@@ -79,6 +79,7 @@ if(ENABLE_WALLET)
       wallet_create_tx.cpp
       wallet_encrypt.cpp
       wallet_loading.cpp
+      wallet_is_spent.cpp
       wallet_ismine.cpp
       wallet_migration.cpp
   )
