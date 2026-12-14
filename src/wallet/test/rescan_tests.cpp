@@ -877,6 +877,132 @@ BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions_parallel, TestChain100Setup
     StopIndex(filter_index, m_node);
 }
 
+BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions_parallel_abort, TestChain100Setup)
+{
+    // Extend the chain past height 100, so the scan shows progress at height
+    // 100 while blocks after it are still being read ahead and checked.
+    for (int i = 0; i < 100; ++i) {
+        CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    }
+    BlockFilterIndex& filter_index{*m_node.block_filter_indexes.emplace_back(
+        node::MakeIndex<BlockFilterIndex>(interfaces::MakeChain(m_node), BlockFilterType::BASIC, 1_MiB, /*f_memory=*/true))};
+    BOOST_REQUIRE(filter_index.Init());
+    filter_index.Sync();
+    BOOST_REQUIRE(filter_index.BlockUntilSyncedToCurrentChain());
+
+    uint256 genesis_hash, tip_hash;
+    int tip_height;
+    {
+        LOCK(Assert(m_node.chainman)->GetMutex());
+        genesis_hash = m_node.chainman->ActiveChain().Genesis()->GetBlockHash();
+        tip_height = m_node.chainman->ActiveChain().Height();
+        tip_hash = m_node.chainman->ActiveChain().Tip()->GetBlockHash();
+    }
+    BOOST_REQUIRE_EQUAL(tip_height, 200);
+
+    // Wallet that owns every coinbase: every block matches the filter.
+    CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+    wallet.m_wallet_par = 4;
+    {
+        LOCK(wallet.cs_wallet);
+        wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+        wallet.SetLastBlockProcessed(tip_height, tip_hash);
+    }
+    AddKey(wallet, coinbaseKey);
+
+    // Abort at the first intermediate progress update (height 100), with
+    // later blocks still queued in the parallel filter checker.
+    bool aborted{false};
+    auto handler = wallet.ShowProgress.connect([&](const std::string&, int progress) {
+        if (aborted || progress == 0 || progress == 100) return;
+        aborted = true;
+        wallet.Scanner().Abort();
+    });
+    {
+        WalletRescanReserver reserver(wallet);
+        BOOST_REQUIRE(reserver.reserve());
+        ASSERT_DEBUG_LOG("fast variant using block filters (4 threads)");
+        const ScanResult result = wallet.Scanner().Scan(genesis_hash, /*start_height=*/0, /*max_height=*/{}, reserver, /*save_progress=*/false);
+        handler.disconnect();
+        BOOST_REQUIRE(aborted);
+        BOOST_CHECK_EQUAL(result.status, ScanResult::USER_ABORT);
+        BOOST_CHECK(result.last_failed_block.IsNull());
+        // The block being processed when the abort arrived is still scanned,
+        // none after it.
+        BOOST_REQUIRE(result.last_scanned_height);
+        BOOST_CHECK_EQUAL(*result.last_scanned_height, 100);
+        BOOST_CHECK_EQUAL(WITH_LOCK(wallet.cs_wallet, return wallet.mapWallet.size()), 100U);
+    }
+
+    // The aborted scan tore down its checker cleanly: a new scan completes.
+    {
+        WalletRescanReserver reserver(wallet);
+        BOOST_REQUIRE(reserver.reserve());
+        const ScanResult result = wallet.Scanner().Scan(genesis_hash, /*start_height=*/0, /*max_height=*/{}, reserver, /*save_progress=*/false);
+        BOOST_CHECK_EQUAL(result.status, ScanResult::SUCCESS);
+        BOOST_CHECK_EQUAL(result.last_scanned_block, tip_hash);
+        BOOST_CHECK_EQUAL(WITH_LOCK(wallet.cs_wallet, return wallet.mapWallet.size()), static_cast<size_t>(tip_height));
+    }
+
+    StopIndex(filter_index, m_node);
+}
+
+BOOST_FIXTURE_TEST_CASE(scan_for_wallet_transactions_parallel_wallet_tip, TestChain100Setup)
+{
+    // The node's tip is ahead of the wallet's last processed block, so the
+    // read-ahead can reach blocks the wallet has not processed yet. The scan
+    // must still stop at the wallet's tip.
+    for (int i = 0; i < 50; ++i) {
+        CreateAndProcessBlock({}, GetScriptForRawPubKey(coinbaseKey.GetPubKey()));
+    }
+    BlockFilterIndex& filter_index{*m_node.block_filter_indexes.emplace_back(
+        node::MakeIndex<BlockFilterIndex>(interfaces::MakeChain(m_node), BlockFilterType::BASIC, 1_MiB, /*f_memory=*/true))};
+    BOOST_REQUIRE(filter_index.Init());
+    filter_index.Sync();
+    BOOST_REQUIRE(filter_index.BlockUntilSyncedToCurrentChain());
+
+    constexpr int WALLET_TIP_HEIGHT{100};
+    uint256 genesis_hash, wallet_tip_hash;
+    {
+        LOCK(Assert(m_node.chainman)->GetMutex());
+        BOOST_REQUIRE_EQUAL(m_node.chainman->ActiveChain().Height(), WALLET_TIP_HEIGHT + 50);
+        genesis_hash = m_node.chainman->ActiveChain().Genesis()->GetBlockHash();
+        wallet_tip_hash = m_node.chainman->ActiveChain()[WALLET_TIP_HEIGHT]->GetBlockHash();
+    }
+
+    CKey unrelated_key;
+    const std::vector<unsigned char> unrelated_secret(32, 42);
+    unrelated_key.Set(unrelated_secret.begin(), unrelated_secret.end(), /*fCompressedIn=*/true);
+
+    // Run with the single and multi-threaded scan, with a wallet whose blocks
+    // all match (scanned path) and one whose blocks are all skipped.
+    for (const int wallet_par : {1, 4}) {
+        for (const bool owns_coinbases : {true, false}) {
+            CWallet wallet(m_node.chain.get(), "", CreateMockableWalletDatabase());
+            wallet.m_wallet_par = wallet_par;
+            {
+                LOCK(wallet.cs_wallet);
+                wallet.SetWalletFlag(WALLET_FLAG_DESCRIPTORS);
+                wallet.SetLastBlockProcessed(WALLET_TIP_HEIGHT, wallet_tip_hash);
+            }
+            AddKey(wallet, owns_coinbases ? coinbaseKey : unrelated_key);
+            WalletRescanReserver reserver(wallet);
+            BOOST_REQUIRE(reserver.reserve());
+            const ScanResult result = wallet.Scanner().Scan(genesis_hash, /*start_height=*/0, /*max_height=*/{}, reserver, /*save_progress=*/false);
+            BOOST_CHECK_EQUAL(result.status, ScanResult::SUCCESS);
+            BOOST_CHECK(result.last_failed_block.IsNull());
+            BOOST_CHECK_EQUAL(result.last_scanned_block, wallet_tip_hash);
+            BOOST_REQUIRE(result.last_scanned_height);
+            BOOST_CHECK_EQUAL(*result.last_scanned_height, WALLET_TIP_HEIGHT);
+            // No coinbase from a block past the wallet's tip was synced.
+            BOOST_CHECK_EQUAL(WITH_LOCK(wallet.cs_wallet, return wallet.mapWallet.size()),
+                              owns_coinbases ? static_cast<size_t>(WALLET_TIP_HEIGHT) : 0U);
+        }
+    }
+
+    StopIndex(filter_index, m_node);
+}
+
 BOOST_AUTO_TEST_SUITE_END()
 
 } // namespace wallet
