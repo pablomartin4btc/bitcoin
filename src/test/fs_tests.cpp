@@ -11,6 +11,7 @@
 #include <fstream>
 #include <ios>
 #include <string>
+#include <system_error>
 
 BOOST_FIXTURE_TEST_SUITE(fs_tests, BasicTestingSetup)
 
@@ -137,6 +138,41 @@ BOOST_AUTO_TEST_CASE(rename)
         BOOST_CHECK_EQUAL(contents, path1_contents);
     }
     fs::remove(path2);
+}
+
+BOOST_AUTO_TEST_CASE(is_symlink)
+{
+    const fs::path tmpfolder{m_args.GetDataDirBase()};
+
+    const fs::path file{tmpfolder / "file"};
+    const fs::path dir{tmpfolder / "dir"};
+    {
+        std::ofstream f{file.std_path()};
+        f << "x";
+    }
+    fs::create_directory(dir);
+    BOOST_CHECK(!IsSymlink(file));
+    BOOST_CHECK(!IsSymlink(dir));
+
+    // A path that does not exist is not a symlink.
+    BOOST_CHECK(!IsSymlink(tmpfolder / "missing"));
+
+    const fs::path file_link{tmpfolder / "file_link"};
+    const fs::path dir_link{tmpfolder / "dir_link"};
+    const fs::path dangling_link{tmpfolder / "dangling_link"};
+    std::error_code ec;
+    fs::create_symlink(file, file_link, ec);
+    if (ec) {
+        // Creating symlinks on Windows can need extra privileges, and GCC MinGW
+        // doesn't support it.
+        BOOST_TEST_MESSAGE("Skipping symlink checks: " << ec.message());
+        return;
+    }
+    fs::create_directory_symlink(dir, dir_link);
+    fs::create_symlink(tmpfolder / "missing", dangling_link);
+    BOOST_CHECK(IsSymlink(file_link));
+    BOOST_CHECK(IsSymlink(dir_link));
+    BOOST_CHECK(IsSymlink(dangling_link));
 }
 
 BOOST_AUTO_TEST_SUITE_END()
